@@ -158,14 +158,24 @@ mpv_command() {
 }
 
 mute_audio() {
-    mpv_command '{"command":["set_property","mute",true]}'
+    if have /usr/bin/wpctl; then
+        run_gui /usr/bin/wpctl set-mute @DEFAULT_AUDIO_SINK@ 1 >/dev/null 2>&1 && return 0
+    fi
+    if have /usr/bin/pactl; then
+        run_gui /usr/bin/pactl set-sink-mute @DEFAULT_SINK@ 1 >/dev/null 2>&1 && return 0
+    fi
     if have /usr/bin/amixer; then
         /usr/bin/amixer set Master mute >/dev/null 2>&1 || true
     fi
 }
 
 unmute_audio() {
-    mpv_command '{"command":["set_property","mute",false]}'
+    if have /usr/bin/wpctl; then
+        run_gui /usr/bin/wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 && return 0
+    fi
+    if have /usr/bin/pactl; then
+        run_gui /usr/bin/pactl set-sink-mute @DEFAULT_SINK@ 0 >/dev/null 2>&1 && return 0
+    fi
     if have /usr/bin/amixer; then
         /usr/bin/amixer set Master unmute >/dev/null 2>&1 || true
     fi
