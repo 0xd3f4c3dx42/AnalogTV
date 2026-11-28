@@ -10,13 +10,15 @@ PROJECT_DIR="/home/analog/FieldStation42"
 REMOTE_SCRIPT="$PROJECT_DIR/scripts/remote.sh"
 WIFI_SCRIPT="$PROJECT_DIR/scripts/wifi-setup.sh"
 RUNTIME_SCRIPT="$PROJECT_DIR/scripts/runtimeReport.sh"
-DISPLAY_SCRIPT="$PROJECT_DIR/scripts/mange_display.sh"
 USB_BASE="/mnt/analogtv"
 USB_CONFS="$USB_BASE/confs"
 USB_CATALOG="$USB_BASE/catalog"
 USB_SCRIPTS="$USB_BASE/scripts"
 LOG_DIR="$PROJECT_DIR/logs"
 TEMPLATES_DIR="/home/analog/Templates"
+OSD_LINK="$PROJECT_DIR/osd/osd.json"
+CUSTOM_OSD="$PROJECT_DIR/scripts/osd.json"
+CUSTOM_OSD_STORAGE="$USB_SCRIPTS/osd.json"
 
 if [ ! -f "$PROJECT_DIR/station_42.py" ]; then
   echo "Error: station_42.py not found in:"
@@ -28,10 +30,32 @@ mkdir -p "$LOG_DIR"
 
 SYMLINK_ISSUE=0
 
+# Terminal colors are used only when output is connected to a terminal.
+if [ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ]; then
+  COLOR_RED=$'\033[0;31m'
+  COLOR_GREEN=$'\033[0;32m'
+  COLOR_YELLOW=$'\033[0;33m'
+  COLOR_RESET=$'\033[0m'
+else
+  COLOR_RED=""
+  COLOR_GREEN=""
+  COLOR_YELLOW=""
+  COLOR_RESET=""
+fi
+
+CURRENT_BRANCH="unknown"
+CURRENT_SHA=""
+CURRENT_VERSION="unknown"
+LATEST_SHA=""
+LATEST_VERSION=""
+GIT_REMOTE_NAME=""
+GIT_REMOTE_BRANCH=""
+GIT_UPDATE_STATUS="unknown"
+
 check_usb_mount() {
-  if [ ! -d "$USB_BASE" ]; then
-    echo "WARNING: AnalogTV drive not detected at:"
-    echo "  $USB_BASE"
+  if [ ! -d "$USB_BASE" ] || ! mountpoint -q "$USB_BASE"; then
+    echo "WARNING: The AnalogTV USB drive is not mounted."
+    echo "Connect the drive, then run AnalogTV again."
     exit 1
   fi
 }
@@ -141,82 +165,325 @@ check_usb_dirs() {
   fi
 }
 
-normalize_path() {
-  local p="$1"
-  while [[ "$p" != "/" && "$p" == */ ]]; do
-    p="${p%/}"
-  done
-  echo "$p"
+symlink_matches() {
+  local link_path="$1"
+  local target="$2"
+  local link_resolved=""
+  local target_resolved=""
+
+  [ -L "$link_path" ] || return 1
+
+  link_resolved="$(readlink -f -- "$link_path" 2>/dev/null || true)"
+  target_resolved="$(readlink -f -- "$target" 2>/dev/null || true)"
+
+  [ -n "$link_resolved" ] &&
+    [ -n "$target_resolved" ] &&
+    [ "$link_resolved" = "$target_resolved" ]
 }
 
-# Detection-only: mark issues, do not exit
+# Detection only. Problems are reported, then option 6 can repair them.
 ensure_symlink() {
   local link_path="$1"
   local target="$2"
   local name="$3"
 
-  if [ -L "$link_path" ]; then
-    local current_target
-    current_target="$(readlink "$link_path")"
-
-    local current_norm
-    local target_norm
-    current_norm="$(normalize_path "$current_target")"
-    target_norm="$(normalize_path "$target")"
-
-    if [ "$current_norm" = "$target_norm" ]; then
-      echo "$name symlink OK: $link_path -> $current_target"
-    else
-      echo "WARNING: $name symlink points to:"
-      echo "  $current_target"
-      echo "but expected:"
-      echo "  $target"
-      echo "This will be fixed if you choose the symlink repair option."
-      SYMLINK_ISSUE=1
-    fi
+  if symlink_matches "$link_path" "$target"; then
+    echo "$name symlink OK: $link_path -> $(readlink "$link_path")"
+  elif [ -L "$link_path" ]; then
+    echo "WARNING: $name symlink is incorrect or broken:"
+    echo "  $link_path -> $(readlink "$link_path")"
+    echo "Expected target:"
+    echo "  $target"
+    SYMLINK_ISSUE=1
   elif [ -e "$link_path" ]; then
     echo "WARNING: '$link_path' exists but is not a symlink."
-    echo "This will be replaced by the symlink repair option."
     SYMLINK_ISSUE=1
   else
-    echo "WARNING: $name symlink not found at $link_path."
-    echo "It will be created by the symlink repair option."
+    echo "WARNING: $name symlink is missing:"
+    echo "  $link_path"
     SYMLINK_ISSUE=1
   fi
 }
 
-fix_symlinks() {
-  echo
-  echo "Fixing confs, catalog, and scripts symlinks in $PROJECT_DIR"
-  for spec in \
-    "confs:$USB_CONFS" \
-    "catalog:$USB_CATALOG" \
-    "scripts:$USB_SCRIPTS"
-  do
-    local name="${spec%%:*}"
-    local target="${spec#*:}"
-    local link_path="$PROJECT_DIR/$name"
+repair_directory_symlink() {
+  local link_path="$1"
+  local target="$2"
+  local name="$3"
 
-    if [ -L "$link_path" ]; then
-      local current_target
-      current_target="$(readlink "$link_path")"
-      if [ "$(normalize_path "$current_target")" != "$(normalize_path "$target")" ]; then
-        echo "Updating $name symlink: $link_path -> $target"
-        rm "$link_path"
-        ln -s "$target" "$link_path"
-      else
-        echo "$name symlink already correct: $link_path -> $current_target"
-      fi
-    elif [ -e "$link_path" ]; then
-      echo "Removing non-symlink $link_path and recreating as symlink -> $target"
-      rm -rf "$link_path"
-      ln -s "$target" "$link_path"
-    else
-      echo "Creating missing $name symlink: $link_path -> $target"
-      ln -s "$target" "$link_path"
+  if [ ! -d "$target" ]; then
+    echo "Error: $name source folder is missing:"
+    echo "  $target"
+    return 1
+  fi
+
+  if symlink_matches "$link_path" "$target"; then
+    echo "$name link is already correct."
+    return 0
+  fi
+
+  if [ -L "$link_path" ]; then
+    echo "Replacing incorrect $name link."
+    rm -- "$link_path"
+  elif [ -e "$link_path" ]; then
+    echo "Replacing the project copy of '$name' with the AnalogTV link."
+    rm -rf -- "$link_path"
+  else
+    echo "Creating $name link."
+  fi
+
+  ln -s "$target" "$link_path"
+  echo "  $link_path -> $target"
+}
+
+prepare_custom_osd() {
+  if [ -f "$CUSTOM_OSD_STORAGE" ]; then
+    return 0
+  fi
+
+  echo "Saving the AnalogTV OSD settings outside the Git project..."
+
+  if [ -f "$CUSTOM_OSD" ]; then
+    cp -- "$CUSTOM_OSD" "$CUSTOM_OSD_STORAGE"
+    echo "  Saved to: $CUSTOM_OSD_STORAGE"
+    return 0
+  fi
+
+  if [ -f "$OSD_LINK" ]; then
+    cp -- "$(readlink -f "$OSD_LINK")" "$CUSTOM_OSD_STORAGE"
+    echo "  Saved to: $CUSTOM_OSD_STORAGE"
+    return 0
+  fi
+
+  echo "Error: No OSD settings file is available to preserve."
+  echo "Expected one of:"
+  echo "  $CUSTOM_OSD"
+  echo "  $OSD_LINK"
+  return 1
+}
+
+repair_osd_symlink() {
+  mkdir -p -- "$(dirname "$OSD_LINK")"
+
+  if ! prepare_custom_osd; then
+    return 1
+  fi
+
+  if symlink_matches "$OSD_LINK" "$CUSTOM_OSD"; then
+    echo "OSD settings link is already correct."
+    return 0
+  fi
+
+  if [ -d "$OSD_LINK" ] && [ ! -L "$OSD_LINK" ]; then
+    echo "Error: Expected an OSD settings file, but found a directory:"
+    echo "  $OSD_LINK"
+    return 1
+  fi
+
+  if [ -e "$OSD_LINK" ] || [ -L "$OSD_LINK" ]; then
+    echo "Replacing FieldStation42's OSD settings file with the AnalogTV link."
+    rm -f -- "$OSD_LINK"
+  else
+    echo "Creating OSD settings link."
+  fi
+
+  ln -s "$CUSTOM_OSD" "$OSD_LINK"
+  echo "  $OSD_LINK -> $CUSTOM_OSD"
+}
+
+fix_symlinks() {
+  local failed=0
+
+  echo
+  echo "Repairing AnalogTV links..."
+
+  # Preserve OSD settings before replacing a project scripts directory.
+  prepare_custom_osd || failed=1
+
+  repair_directory_symlink "$PROJECT_DIR/confs" "$USB_CONFS" "confs" || failed=1
+  repair_directory_symlink "$PROJECT_DIR/catalog" "$USB_CATALOG" "catalog" || failed=1
+  repair_directory_symlink "$PROJECT_DIR/scripts" "$USB_SCRIPTS" "scripts" || failed=1
+  repair_osd_symlink || failed=1
+
+  echo
+  if [ "$failed" -eq 0 ]; then
+    echo "AnalogTV symlink repair complete."
+    return 0
+  fi
+
+  echo "One or more AnalogTV links could not be repaired."
+  return 1
+}
+
+refresh_version_info() {
+  CURRENT_BRANCH="unknown"
+  CURRENT_SHA=""
+  CURRENT_VERSION="unknown"
+  LATEST_SHA=""
+  LATEST_VERSION=""
+  GIT_REMOTE_NAME=""
+  GIT_REMOTE_BRANCH=""
+  GIT_UPDATE_STATUS="unknown"
+
+  if ! git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    GIT_UPDATE_STATUS="not-git"
+    return 0
+  fi
+
+  CURRENT_SHA="$(git -C "$PROJECT_DIR" rev-parse HEAD 2>/dev/null || true)"
+  CURRENT_BRANCH="$(git -C "$PROJECT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  [ -n "$CURRENT_BRANCH" ] || CURRENT_BRANCH="detached"
+
+  local described=""
+  described="$(git -C "$PROJECT_DIR" describe --tags --always 2>/dev/null || true)"
+  if [ -n "$described" ]; then
+    CURRENT_VERSION="$described"
+  elif [ -n "$CURRENT_SHA" ]; then
+    CURRENT_VERSION="${CURRENT_SHA:0:7}"
+  fi
+
+  local upstream=""
+  upstream="$(git -C "$PROJECT_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
+
+  if [ -n "$upstream" ] && [[ "$upstream" == */* ]]; then
+    GIT_REMOTE_NAME="${upstream%%/*}"
+    GIT_REMOTE_BRANCH="${upstream#*/}"
+  else
+    GIT_REMOTE_NAME="origin"
+    GIT_REMOTE_BRANCH="$CURRENT_BRANCH"
+    if [ -z "$GIT_REMOTE_BRANCH" ] || [ "$GIT_REMOTE_BRANCH" = "detached" ]; then
+      GIT_REMOTE_BRANCH="main"
     fi
-  done
-  echo "Symlink repair complete."
+  fi
+
+  local remote_url=""
+  remote_url="$(git -C "$PROJECT_DIR" remote get-url "$GIT_REMOTE_NAME" 2>/dev/null || true)"
+  if [ -z "$remote_url" ]; then
+    GIT_UPDATE_STATUS="no-remote"
+    return 0
+  fi
+
+  local remote_line=""
+  if command -v timeout >/dev/null 2>&1; then
+    if [[ "$remote_url" == git@* || "$remote_url" == ssh://* ]]; then
+      remote_line="$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=4' timeout 6 git ls-remote "$remote_url" "refs/heads/$GIT_REMOTE_BRANCH" 2>/dev/null | head -n 1 || true)"
+    else
+      remote_line="$(GIT_TERMINAL_PROMPT=0 timeout 6 git ls-remote "$remote_url" "refs/heads/$GIT_REMOTE_BRANCH" 2>/dev/null | head -n 1 || true)"
+    fi
+  else
+    remote_line="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$remote_url" "refs/heads/$GIT_REMOTE_BRANCH" 2>/dev/null | head -n 1 || true)"
+  fi
+
+  LATEST_SHA="$(printf '%s\n' "$remote_line" | awk 'NR == 1 {print $1}')"
+  if [ -z "$LATEST_SHA" ]; then
+    GIT_UPDATE_STATUS="offline"
+    return 0
+  fi
+
+  LATEST_VERSION="${LATEST_SHA:0:7}"
+  if [ "$CURRENT_SHA" = "$LATEST_SHA" ]; then
+    GIT_UPDATE_STATUS="current"
+  else
+    GIT_UPDATE_STATUS="update-available"
+  fi
+}
+
+show_version_info() {
+  echo "FieldStation42 version:"
+  printf "  Installed: %s (%s)\n" "$CURRENT_VERSION" "$CURRENT_BRANCH"
+
+  case "$GIT_UPDATE_STATUS" in
+    current)
+      printf "  Latest:    %s%s (%s)%s\n" "$COLOR_GREEN" "$LATEST_VERSION" "$GIT_REMOTE_BRANCH" "$COLOR_RESET"
+      printf "  Status:    %sUp to date%s\n" "$COLOR_GREEN" "$COLOR_RESET"
+      ;;
+    update-available)
+      printf "  Latest:    %s%s (%s)%s\n" "$COLOR_RED" "$LATEST_VERSION" "$GIT_REMOTE_BRANCH" "$COLOR_RESET"
+      printf "  Status:    %sUpdate available%s\n" "$COLOR_RED" "$COLOR_RESET"
+      ;;
+    not-git)
+      printf "  Status:    %sVersion check unavailable%s\n" "$COLOR_YELLOW" "$COLOR_RESET"
+      ;;
+    no-remote)
+      printf "  Status:    %sNo GitHub remote configured%s\n" "$COLOR_YELLOW" "$COLOR_RESET"
+      ;;
+    offline|unknown)
+      # Per the offline behavior, show only the installed version.
+      ;;
+  esac
+}
+
+update_fieldstation42_and_fix_symlinks() {
+  echo
+  echo "FieldStation42 update and AnalogTV repair"
+  echo "-----------------------------------------"
+
+  refresh_version_info
+  show_version_info
+  echo
+
+  case "$GIT_UPDATE_STATUS" in
+    update-available)
+      echo "A FieldStation42 update is available."
+      echo "The update replaces local project changes, then restores AnalogTV links."
+      read -rp "Install the FieldStation42 update now? [y/N] " update_answer
+      case "${update_answer:-N}" in
+        y|Y|yes|YES)
+          echo
+
+          if ! prepare_custom_osd; then
+            echo "The update was canceled so your current OSD settings are not lost."
+          else
+            echo "Updating FieldStation42..."
+
+            if ! git -C "$PROJECT_DIR" reset --hard HEAD; then
+              echo "Error: FieldStation42 could not be reset before updating."
+            elif ! GIT_TERMINAL_PROMPT=0 git -C "$PROJECT_DIR" pull --ff-only "$GIT_REMOTE_NAME" "$GIT_REMOTE_BRANCH"; then
+              echo "Error: The FieldStation42 update could not be installed."
+              echo "Continue with the symlink repair below."
+            else
+              echo "FieldStation42 update complete."
+              refresh_version_info
+              printf "Installed version: %s (%s)\n" "$CURRENT_VERSION" "$CURRENT_BRANCH"
+            fi
+          fi
+          ;;
+        *)
+          echo "FieldStation42 update skipped."
+          ;;
+      esac
+      ;;
+    current)
+      echo "FieldStation42 is already up to date."
+      ;;
+    offline)
+      echo "GitHub could not be reached. The installed version was not changed."
+      ;;
+    no-remote)
+      echo "No GitHub remote is configured, so the update check was skipped."
+      ;;
+    not-git)
+      echo "The FieldStation42 folder is not a Git checkout, so it cannot be updated here."
+      ;;
+    *)
+      echo "The FieldStation42 update status could not be determined."
+      ;;
+  esac
+
+  echo
+  read -rp "Fix AnalogTV symlinks now? [y/N] " fix_answer
+  case "${fix_answer:-N}" in
+    y|Y|yes|YES)
+      if fix_symlinks; then
+        echo "AnalogTV is ready."
+      else
+        echo "AnalogTV link repair finished with errors."
+        return 1
+      fi
+      ;;
+    *)
+      echo "Symlink repair skipped."
+      ;;
+  esac
 }
 
 program_remote() {
@@ -265,7 +532,7 @@ wifi_setup() {
 
 runtime_report() {
   echo
-  echo "Running total playtime scan for all channels..."
+  echo "Running total runtime scan for all channel videos..."
   echo
 
   if [ ! -f "$RUNTIME_SCRIPT" ]; then
@@ -284,29 +551,6 @@ runtime_report() {
   fi
 
   "$RUNTIME_SCRIPT"
-}
-
-return_to_desktop() {
-  echo
-  echo "Returning to desktop..."
-  echo
-
-  if [ ! -f "$DISPLAY_SCRIPT" ]; then
-    echo "mange_display.sh not found at:"
-    echo "  $DISPLAY_SCRIPT"
-    echo "Expected path: /home/analog/FieldStation42/scripts/mange_display.sh"
-    return 1
-  fi
-
-  if [ ! -x "$DISPLAY_SCRIPT" ]; then
-    echo "mange_display.sh is not executable. Making it executable."
-    chmod +x "$DISPLAY_SCRIPT" || {
-      echo "Failed to chmod +x mange_display.sh"
-      return 1
-    }
-  fi
-
-  "$DISPLAY_SCRIPT"
 }
 
 run_in_background() {
@@ -415,6 +659,7 @@ check_usb_dirs
 ensure_symlink "$PROJECT_DIR/confs"   "$USB_CONFS"   "Config (confs)"
 ensure_symlink "$PROJECT_DIR/catalog" "$USB_CATALOG" "Catalog"
 ensure_symlink "$PROJECT_DIR/scripts" "$USB_SCRIPTS" "Scripts"
+ensure_symlink "$OSD_LINK" "$CUSTOM_OSD" "OSD settings"
 
 echo
 echo "Using project directory:"
@@ -422,6 +667,10 @@ echo "  $PROJECT_DIR"
 echo
 
 cd "$PROJECT_DIR"
+
+refresh_version_info
+show_version_info
+echo
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "Error: python3 not found in PATH."
@@ -437,17 +686,16 @@ echo "What would you like to do?"
 echo "  1) Scan new files and rebuild catalog"
 echo "  2) Schedule options (add day / week / month)"
 echo "  3) Show schedule for all channels"
-echo "  4) Scan total playtime for all channels"
+echo "  4) Scan total runtime for all channel videos"
 echo "  5) Delete all schedules (advanced / destructive)"
-echo "  6) Fix confs/catalog/scripts symlinks"
+echo "  6) Update FieldStation42 and fix AnalogTV symlinks"
 echo "  7) Remote control options"
 echo "  8) Join new Wi-Fi network"
 echo "  9) Reboot AnalogTV"
-echo "  10) Return to desktop"
 echo "  0) Cancel / exit"
 echo
 
-read -rp "Enter choice [0-10]: " choice
+read -rp "Enter choice [0-9]: " choice
 
 ACTION_DESC=""
 COMMANDS=()
@@ -471,7 +719,7 @@ case "$choice" in
     RUN_IN_BACKGROUND=0
     ;;
   4)
-    ACTION_DESC="Scan total playtime for all channels"
+    ACTION_DESC="Scan total runtime for all channel videos"
     COMMANDS=("runtime_report")
     RUN_IN_BACKGROUND=0
     ;;
@@ -506,9 +754,8 @@ case "$choice" in
     esac
     ;;
   6)
-    ACTION_DESC="Fix confs/catalog/scripts symlinks"
-    COMMANDS=("fix_symlinks")
-    RUN_IN_BACKGROUND=0
+    update_fieldstation42_and_fix_symlinks
+    exit 0
     ;;
   7)
     ACTION_DESC="Remote control options"
@@ -536,11 +783,6 @@ case "$choice" in
         ;;
     esac
     ;;
-  10)
-    ACTION_DESC="Return to desktop"
-    COMMANDS=("return_to_desktop")
-    RUN_IN_BACKGROUND=0
-    ;;
   0|"")
     echo "Canceled. No changes made."
     exit 0
@@ -559,7 +801,7 @@ fi
 echo
 echo "You chose: $ACTION_DESC"
 
-if [ "$ACTION_DESC" = "Scan total playtime for all channels" ]; then
+if [ "$ACTION_DESC" = "Scan total runtime for all channel videos" ]; then
   echo "Note: This scan can take several minutes, especially if you have a lot of content."
 fi
 
