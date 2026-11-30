@@ -19,6 +19,14 @@ TEMPLATES_DIR="/home/analog/Templates"
 OSD_LINK="$PROJECT_DIR/osd/osd.json"
 CUSTOM_OSD="$PROJECT_DIR/scripts/osd.json"
 CUSTOM_OSD_STORAGE="$USB_SCRIPTS/osd.json"
+RUNTIME_DIR="$PROJECT_DIR/runtime"
+
+# This controller must never create root-owned Git, runtime, or log files.
+if [ "$(id -un)" != "analog" ]; then
+  echo "Error: AnalogTV must be run as user 'analog' (without sudo)."
+  echo "Run: AnalogTV"
+  exit 1
+fi
 
 if [ ! -f "$PROJECT_DIR/station_42.py" ]; then
   echo "Error: station_42.py not found in:"
@@ -314,6 +322,88 @@ fix_symlinks() {
   return 1
 }
 
+# FieldStation42 needs to write its runtime database and lock files as analog.
+# Repair only this local directory; never alter ownership of the USB drive.
+repair_runtime_permissions() {
+  local owner="analog"
+  local group="$(id -gn)"
+  local wrong_owner=""
+
+  if [ "$(id -un)" != "$owner" ]; then
+    echo "Error: Run AnalogTV as '$owner', not with sudo."
+    return 1
+  fi
+
+  if [ -L "$RUNTIME_DIR" ]; then
+    echo "Error: The FieldStation42 runtime folder is unexpectedly a symlink."
+    echo "  $RUNTIME_DIR"
+    echo "No permissions were changed."
+    return 1
+  fi
+
+  if [ -e "$RUNTIME_DIR" ] && [ ! -d "$RUNTIME_DIR" ]; then
+    echo "Error: The runtime path is not a directory: $RUNTIME_DIR"
+    return 1
+  fi
+
+  if [ ! -d "$RUNTIME_DIR" ]; then
+    if ! mkdir -p -- "$RUNTIME_DIR"; then
+      echo "Error: Cannot create FieldStation42 runtime directory."
+      return 1
+    fi
+  fi
+
+  # -P keeps find inside runtime even if entries happen to be symlinks.
+  wrong_owner="$(find -P "$RUNTIME_DIR" \( ! -user "$owner" -o ! -group "$group" \) -print -quit 2>/dev/null || true)"
+  if [ -z "$wrong_owner" ] && [ -w "$RUNTIME_DIR" ]; then
+    echo "Runtime permissions are correct."
+    return 0
+  fi
+
+  echo "Fixing runtime ownership for user '$owner'..."
+  # -h prevents changing the targets of symlinks inside runtime.
+  if ! sudo chown -hR "$owner:$group" -- "$RUNTIME_DIR"; then
+    echo "Error: Could not repair FieldStation42 runtime ownership."
+    return 1
+  fi
+
+  if [ ! -w "$RUNTIME_DIR" ]; then
+    echo "Error: The runtime directory is still not writable by '$owner'."
+    return 1
+  fi
+
+  wrong_owner="$(find -P "$RUNTIME_DIR" \( ! -user "$owner" -o ! -group "$group" \) -print -quit 2>/dev/null || true)"
+  if [ -n "$wrong_owner" ]; then
+    echo "Error: Some runtime files still have incorrect ownership."
+    return 1
+  fi
+
+  echo "Runtime permissions repaired."
+}
+
+# A catalog rebuild clears its generated schedules, so both steps are required.
+# Run as analog, never with sudo. Stop immediately if either command fails.
+rebuild_after_update() {
+  echo
+  echo "Rebuilding FieldStation42 catalog..."
+  echo "This can take several minutes."
+  if ! (cd "$PROJECT_DIR" && python3 station_42.py --rebuild_catalog); then
+    echo "Error: Catalog rebuild failed. Schedules were not generated."
+    echo "After correcting the error, use AnalogTV menu option 1."
+    return 1
+  fi
+
+  echo
+  echo "Generating one month of schedules..."
+  if ! (cd "$PROJECT_DIR" && python3 station_42.py -m); then
+    echo "Error: Schedule generation failed."
+    echo "After correcting the error, use AnalogTV menu option 2 to add a month."
+    return 1
+  fi
+
+  echo "Catalog and one month of schedules are ready."
+}
+
 refresh_version_info() {
   CURRENT_BRANCH="unknown"
   CURRENT_SHA=""
@@ -412,6 +502,141 @@ show_version_info() {
   esac
 }
 
+perform_fieldstation_update_and_reboot() {
+  local installed_version=""
+
+  echo "[$(date)] FieldStation42 update started."
+
+  if ! prepare_custom_osd; then
+    echo "Error: The update was stopped so the current OSD settings are not lost."
+    return 1
+  fi
+
+  echo
+  echo "Resetting the local FieldStation42 checkout..."
+  if ! git -C "$PROJECT_DIR" reset --hard HEAD; then
+    echo "Error: FieldStation42 could not be reset before updating."
+    return 1
+  fi
+
+  echo
+  echo "Downloading the FieldStation42 update..."
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$PROJECT_DIR" pull --ff-only "$GIT_REMOTE_NAME" "$GIT_REMOTE_BRANCH"; then
+    echo "Error: The FieldStation42 update could not be installed."
+    echo "AnalogTV will not reboot."
+    return 1
+  fi
+
+  installed_version="$(git -C "$PROJECT_DIR" describe --tags --always 2>/dev/null || true)"
+  if [ -z "$installed_version" ]; then
+    installed_version="$(git -C "$PROJECT_DIR" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
+  fi
+
+  echo
+  echo "FieldStation42 update complete."
+  echo "Installed version: $installed_version"
+
+  echo
+  echo "Restoring AnalogTV symlinks..."
+  if ! fix_symlinks; then
+    echo "Error: AnalogTV symlinks could not be repaired."
+    echo "The catalog was not rebuilt and AnalogTV will not reboot."
+    return 1
+  fi
+
+  echo
+  if ! repair_runtime_permissions; then
+    echo "Error: Runtime permissions could not be repaired."
+    echo "The catalog was not rebuilt and AnalogTV will not reboot."
+    return 1
+  fi
+
+  if ! rebuild_after_update; then
+    echo "AnalogTV will not reboot because the rebuild did not finish successfully."
+    return 1
+  fi
+
+  echo
+  echo "FieldStation42 update and AnalogTV setup complete."
+  echo "Synchronizing files before reboot..."
+  sync
+  echo "Rebooting AnalogTV now..."
+
+  if ! sudo -n reboot; then
+    echo "Error: Automatic reboot failed."
+    echo "Run 'sudo reboot' manually."
+    return 1
+  fi
+}
+
+run_update_job() {
+  local ts=""
+  local logfile=""
+  local worker_pid=""
+  local tail_pid=""
+  local status=0
+
+  echo
+  echo "Administrator permission is required for permission repair and the final reboot."
+  if ! sudo -v; then
+    echo "Update canceled because administrator permission was not granted."
+    return 1
+  fi
+
+  ts="$(date +%Y%m%d-%H%M%S)"
+  logfile="$LOG_DIR/AnalogTV_update_${ts}.log"
+  : > "$logfile"
+
+  echo
+  echo "Starting the FieldStation42 update."
+  echo "The catalog will be rebuilt, one month of schedules will be added,"
+  echo "and AnalogTV will reboot automatically when everything succeeds."
+  echo
+  echo "This job will continue if this terminal or SSH connection closes."
+  echo "Live progress:"
+  echo "------------------------------------------------------------------"
+
+  (
+    trap '' HUP INT
+    exec </dev/null
+
+    # Keep the sudo timestamp active while the detached update is running.
+    (
+      while sleep 60; do
+        sudo -n -v >/dev/null 2>&1 || exit 0
+      done
+    ) &
+    local keepalive_pid=$!
+    trap 'kill "$keepalive_pid" 2>/dev/null || true' EXIT
+
+    perform_fieldstation_update_and_reboot
+  ) >>"$logfile" 2>&1 &
+  worker_pid=$!
+
+  tail -n +1 -f "$logfile" &
+  tail_pid=$!
+
+  if wait "$worker_pid" 2>/dev/null; then
+    status=0
+  else
+    status=$?
+  fi
+
+  kill "$tail_pid" 2>/dev/null || true
+  wait "$tail_pid" 2>/dev/null || true
+
+  echo "------------------------------------------------------------------"
+
+  if [ "$status" -eq 0 ]; then
+    echo "Update complete. Automatic reboot requested."
+  else
+    echo "The update stopped because a step failed. AnalogTV was not rebooted."
+    echo "Full log: $logfile"
+  fi
+
+  return "$status"
+}
+
 update_fieldstation42_and_fix_symlinks() {
   echo
   echo "FieldStation42 update and AnalogTV repair"
@@ -424,28 +649,20 @@ update_fieldstation42_and_fix_symlinks() {
   case "$GIT_UPDATE_STATUS" in
     update-available)
       echo "A FieldStation42 update is available."
-      echo "The update replaces local project changes, then restores AnalogTV links."
-      read -rp "Install the FieldStation42 update now? [y/N] " update_answer
+      echo
+      echo "WARNING: A successful update will automatically:"
+      echo "  - Replace local FieldStation42 project files with the GitHub version"
+      echo "  - Restore the AnalogTV symlinks"
+      echo "  - Repair runtime permissions"
+      echo "  - Rebuild the catalog and add one month of schedules"
+      echo "  - Reboot AnalogTV"
+      echo
+      echo "Do not unplug AnalogTV during this process."
+      read -rp "Install the update and reboot automatically when finished? [y/N] " update_answer
       case "${update_answer:-N}" in
         y|Y|yes|YES)
-          echo
-
-          if ! prepare_custom_osd; then
-            echo "The update was canceled so your current OSD settings are not lost."
-          else
-            echo "Updating FieldStation42..."
-
-            if ! git -C "$PROJECT_DIR" reset --hard HEAD; then
-              echo "Error: FieldStation42 could not be reset before updating."
-            elif ! GIT_TERMINAL_PROMPT=0 git -C "$PROJECT_DIR" pull --ff-only "$GIT_REMOTE_NAME" "$GIT_REMOTE_BRANCH"; then
-              echo "Error: The FieldStation42 update could not be installed."
-              echo "Continue with the symlink repair below."
-            else
-              echo "FieldStation42 update complete."
-              refresh_version_info
-              printf "Installed version: %s (%s)\n" "$CURRENT_VERSION" "$CURRENT_BRANCH"
-            fi
-          fi
+          run_update_job
+          return $?
           ;;
         *)
           echo "FieldStation42 update skipped."
@@ -469,6 +686,7 @@ update_fieldstation42_and_fix_symlinks() {
       ;;
   esac
 
+  # When no update was installed, standalone symlink repair remains optional.
   echo
   read -rp "Fix AnalogTV symlinks now? [y/N] " fix_answer
   case "${fix_answer:-N}" in
@@ -644,6 +862,10 @@ schedule_options_menu() {
   read -rp "Proceed? [y/N] " confirm
   case "${confirm:-N}" in
     y|Y|yes|YES)
+      if ! repair_runtime_permissions; then
+        echo "Cannot continue until runtime permissions are corrected."
+        return 1
+      fi
       run_in_background "$desc" "${cmds[@]}"
       ;;
     *)
@@ -817,6 +1039,12 @@ case "${confirm:-N}" in
       done
       echo "Done."
     else
+      if [ "$ACTION_DESC" = "Scan new files and rebuild catalog" ]; then
+        if ! repair_runtime_permissions; then
+          echo "Cannot rebuild the catalog until runtime permissions are corrected."
+          exit 1
+        fi
+      fi
       run_in_background "$ACTION_DESC" "${COMMANDS[@]}"
     fi
 
