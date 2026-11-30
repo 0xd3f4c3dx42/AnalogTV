@@ -17,7 +17,7 @@ https://mega.nz/file/iGwwQZ5T#-sRgNqSGvOq8siOgSB8YY7N1xCsk8qktMklIZLqAwuY
 
 This does require one command I for got to do
 
-**sudo ln -s /media/analog/ANALOGTV /mnt/analogtv**
+'sudo ln -s /media/analog/ANALOGTV /mnt/analogtv'
 
 _**FieldStation42 has been updated to c313f7d**_
 
