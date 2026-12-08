@@ -12,8 +12,8 @@ https://www.youtube.com/watch?v=RRlkJXp7n9o
 
 Use Balena Etcher to restore full disk image of **AnalogTV** for Raspberry pi 3 or 4 set to composite out (Soldered on test pads or using this adapter https://www.amazon.com/Adafruit-Composite-Video-Raspberry-ADA2881/dp/B06W2JXLSK) with full FieldStation42 configuration:
 
-New image 11/29/26:
-https://mega.nz/file/iGwwQZ5T#-sRgNqSGvOq8siOgSB8YY7N1xCsk8qktMklIZLqAwuY
+New image 12/07/26:
+https://mega.nz/file/CO5EDB6b#oGZ6yYXo1pry9Op_U58LLIvj4vqfs5Njs1p8o2ptHaU
 
 This does require one command I for got to do
 
