@@ -15,8 +15,7 @@ Use Balena Etcher to restore full disk image of **AnalogTV** for Raspberry pi 3 
 New image 12/17/26:
 https://mega.nz/file/qPQxCSTB#gYNYW2ePRsjxJP5FqX0eAui2gXu898hC13t-2v9c5mM
 
-This does require one command I for got to do
-
+Requires a fix:
 **sudo ln -s /media/analog/ANALOGTV /mnt/analogtv**
 
 _**FieldStation42 has been updated to c313f7d**_
